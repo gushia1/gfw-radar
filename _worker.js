@@ -1,5 +1,7 @@
-// GFW Radar — 自有优选 IP 提取 + 节点连通性检测
-// 数据来源：主源 776771.xyz，备用源 ipdb.api.030101.xyz，兜底内置静态快照。
+// GFW Radar — 自有优选 IP 提取 + 本地测速优选 + 节点连通性检测
+// 优选数据来源：主源 776771.xyz，备用源 ipdb.api.030101.xyz，兜底内置静态快照。
+// 本地测速优选不依赖第三方：候选 = 当前优选列表 + Cloudflare 官方 IP 段抽样，
+// 由用户浏览器逐个计时排名（见前端 measureIp 注释）。
 import { connect } from 'cloudflare:sockets';
 
 const SOURCE_BASE = 'https://776771.xyz';
@@ -169,6 +171,38 @@ async function fetchPreferredAny(regions, count) {
   }
 }
 
+// Cloudflare 官方 IPv4 段（cloudflare.com/ips 公布的主要段），本地测速候选抽样用。
+export const CF_RANGES = [
+  '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '172.68.0.0/14',
+  '162.158.0.0/15', '162.159.0.0/16', '141.101.64.0/18', '108.162.192.0/18',
+  '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17',
+];
+
+export function ipToInt(ip) {
+  return ip.split('.').reduce((acc, o) => ((acc << 8) + Number(o)) >>> 0, 0);
+}
+export function intToIp(n) {
+  return [24, 16, 8, 0].map((s) => (n >>> s) & 255).join('.');
+}
+
+// 每段抽 perRange 个地址（避开段首尾），rng 可注入以便自测。
+export function generateRangeCandidates(perRange = 4, rng = Math.random) {
+  const out = [];
+  for (const cidr of CF_RANGES) {
+    const [base, bitsStr] = cidr.split('/');
+    const size = 2 ** (32 - Number(bitsStr));
+    const baseInt = ipToInt(base);
+    const seen = new Set();
+    for (let i = 0; i < perRange; i++) {
+      let offset = 1 + Math.floor(rng() * (size - 2));
+      while (seen.has(offset)) offset = 1 + Math.floor(rng() * (size - 2));
+      seen.add(offset);
+      out.push({ ip: intToIp((baseInt + offset) >>> 0), port: 443, source: 'cf-range', range: cidr });
+    }
+  }
+  return out;
+}
+
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -212,6 +246,34 @@ async function handleSub(url) {
       'X-Fallback': String(r.fallback),
     },
   });
+}
+
+// 本地测速候选：当前优选列表（主源/备用源/快照任一）+ CF 官方段抽样，去重后约 70-80 个。
+async function handleCandidates() {
+  const r = await fetchPreferredAny(ALLOWED_REGIONS, 5);
+  const byIp = new Map();
+  for (const i of r.items) {
+    if (!byIp.has(i.ip)) {
+      byIp.set(i.ip, { ip: i.ip, port: 443, source: 'preferred', region: i.region, location: i.location });
+    }
+  }
+  for (const c of generateRangeCandidates(4)) {
+    if (!byIp.has(c.ip)) byIp.set(c.ip, c);
+  }
+  const candidates = [...byIp.values()];
+  return json(
+    {
+      ok: true,
+      total: candidates.length,
+      preferredSource: r.source,
+      fallback: r.fallback,
+      note: '候选 = 当前优选列表 + Cloudflare 官方 IP 段随机抽样；延迟由用户浏览器本地实测排名，不依赖第三方测速数据。',
+      generatedAt: new Date().toISOString(),
+      candidates,
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
 }
 
 function validTarget(t) {
@@ -307,6 +369,8 @@ th{color:var(--muted);font-weight:500}
 .copy:hover{color:#fff;border-color:var(--accent)}
 .note{color:var(--warn);font-size:12px;line-height:1.7;margin-top:10px}
 .status{color:var(--muted);font-size:13px}
+.bar{height:8px;background:rgba(255,255,255,.08);border-radius:99px;overflow:hidden;margin:10px 0;display:none}
+.bar>div{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--cyan));transition:width .2s}
 @media(max-width:640px){.hide-m{display:none}}
 </style>
 </head>
@@ -327,6 +391,20 @@ th{color:var(--muted);font-weight:500}
 <span class="status" id="prefStatus"></span>
 </div>
 <div id="prefTable"></div>
+</div>
+
+<div class="card">
+<h2>📍 本地测速优选（用当前设备当探针）</h2>
+<p class="sub" style="margin-bottom:10px">从当前优选列表 + Cloudflare 官方 IP 段抽样约 70-80 个候选，在本机浏览器逐个实测 HTTPS 建连耗时并排名，不依赖任何第三方测速数据。结果只对当前网络（这条宽带/流量）最准，换网络请重测。</p>
+<div class="row">
+<button class="btn" id="speed">开始本地测速</button>
+<button class="btn ghost" id="speedCopySub" disabled>复制订阅格式</button>
+<button class="btn ghost" id="speedUse" disabled>用作优选列表</button>
+<span class="status" id="speedStatus"></span>
+</div>
+<div class="bar" id="speedBar"><div></div></div>
+<div id="speedTable"></div>
+<p class="note">⚠️ 测的是当前设备到该 IP 的 HTTPS 建连耗时（含 TCP+TLS），不是下载速度；每个 IP 只测一次，偶有抖动可重测。直连 IP 时证书与 IP 不匹配，浏览器会报错拦截——本站以报错返回的耗时计时，仍能反映线路快慢；个别 IP 测不通/超时属正常，已自动剔除。排名靠前也请在客户端里最终实测。</p>
 </div>
 
 <div class="card">
@@ -353,6 +431,11 @@ REGIONS.forEach(([code,name])=>{
 let items=[];
 function params(){return 'regions='+[...selected].join('-')+'&count='+document.getElementById('count').value}
 async function copyText(t,btn){try{await navigator.clipboard.writeText(t);const o=btn.textContent;btn.textContent='已复制 ✓';setTimeout(()=>btn.textContent=o,1200)}catch{prompt('复制失败，请手动复制：',t)}}
+function renderPreferred(){
+  document.getElementById('prefTable').innerHTML='<table><tr><th>IP:端口</th><th>地区</th><th class="hide-m">位置</th><th>延迟</th><th></th></tr>'+
+    items.map(i=>'<tr><td class="mono">'+i.address+'</td><td>'+i.regionName+(i.region?' ('+i.region+')':'')+'</td><td class="hide-m">'+i.location+'</td><td class="ms">'+(i.latency==null?'—':i.latency+' ms')+' '+(i.good?'<span class="good">优</span>':'')+'</td><td><button class="copy" data-addr="'+i.address+'">复制</button></td></tr>').join('')+'</table>';
+  document.querySelectorAll('#prefTable .copy').forEach(b=>b.onclick=()=>copyText(b.dataset.addr,b));
+}
 document.getElementById('copySub').onclick=e=>copyText(location.origin+'/sub?'+params(),e.target);
 document.getElementById('copyAll').onclick=e=>copyText(items.map(i=>i.raw).join('\\n'),e.target);
 document.getElementById('load').onclick=async e=>{
@@ -364,11 +447,64 @@ document.getElementById('load').onclick=async e=>{
     if(!d.ok)throw new Error(d.error||'提取失败');
     items=d.items;
     st.textContent='共 '+d.total+' 条 · 数据来源：'+(d.fallback==='snapshot'?'内置快照':d.fallback?'备用源':'主源')+'（'+d.source+'）· 更新 '+new Date(d.fetchedAt).toLocaleString();
-    document.getElementById('prefTable').innerHTML='<table><tr><th>IP:端口</th><th>地区</th><th class="hide-m">位置</th><th>延迟</th><th></th></tr>'+
-      items.map(i=>'<tr><td class="mono">'+i.address+'</td><td>'+i.regionName+' ('+i.region+')</td><td class="hide-m">'+i.location+'</td><td class="ms">'+(i.latency==null?'—':i.latency+' ms')+' '+(i.good?'<span class="good">优</span>':'')+'</td><td><button class="copy" data-addr="'+i.address+'">复制</button></td></tr>').join('')+'</table>';
-    document.querySelectorAll('.copy').forEach(b=>b.onclick=()=>copyText(b.dataset.addr,b));
+    renderPreferred();
   }catch(err){st.textContent='❌ '+err.message}
   btn.disabled=false;
+};
+// 本地测速原理与局限：浏览器无法做裸 TCP 计时，只能发 HTTPS 请求计时。
+// 直连 IP 时证书 SAN 不含该 IP，TLS 握手后浏览器会以证书错误拒绝，
+// 但从发起到报错的耗时已包含 DNS(无)+TCP 建连+TLS 握手，仍能反映线路 RTT，
+// 故 catch 后也以耗时计分；只有超时(3s)或耗时异常才判失败。
+// no-cors 避免跨域拦截提前短路；加随机参数防缓存。单次采样有抖动，结果供参考。
+let speedResults=[];
+async function measureIp(ip){
+  const ctrl=new AbortController();let timedOut=false;
+  const timer=setTimeout(()=>{timedOut=true;ctrl.abort()},3000);
+  const start=performance.now();
+  try{await fetch('https://'+ip+'/favicon.ico?r='+Math.random(),{mode:'no-cors',cache:'no-store',signal:ctrl.signal})}catch(err){}
+  clearTimeout(timer);
+  const ms=Math.round(performance.now()-start);
+  return {ip,ms,ok:!timedOut&&ms<3000};
+}
+document.getElementById('speed').onclick=async e=>{
+  const btn=e.target,st=document.getElementById('speedStatus'),bar=document.getElementById('speedBar');
+  btn.disabled=true;document.getElementById('speedCopySub').disabled=true;document.getElementById('speedUse').disabled=true;
+  st.textContent='获取候选 IP…';
+  try{
+    const r=await fetch('/api/candidates');const d=await r.json();
+    if(!d.ok)throw new Error(d.error||'获取候选失败');
+    const cands=d.candidates;let done=0,next=0;const results=[];
+    bar.style.display='block';bar.firstElementChild.style.width='0%';
+    st.textContent='测速中 0/'+cands.length+'（并发 10，单 IP 超时 3 秒）';
+    async function worker(){
+      while(next<cands.length){
+        const c=cands[next++];
+        const res=await measureIp(c.ip);
+        results.push(Object.assign({},c,res));done++;
+        bar.firstElementChild.style.width=Math.round(done/cands.length*100)+'%';
+        st.textContent='测速中 '+done+'/'+cands.length;
+      }
+    }
+    await Promise.all(Array.from({length:10},worker));
+    speedResults=results.filter(x=>x.ok).sort((a,b)=>a.ms-b.ms).slice(0,20);
+    const failed=results.length-results.filter(x=>x.ok).length;
+    st.textContent='测速完成 · 成功 '+(results.length-failed)+' / 失败 '+failed+' · '+new Date().toLocaleTimeString()+'（当前网络实测）';
+    document.getElementById('speedTable').innerHTML=speedResults.length?
+      '<table><tr><th>排名</th><th>IP:端口</th><th>本地耗时</th><th class="hide-m">来源</th><th></th></tr>'+
+      speedResults.map((x,idx)=>'<tr><td>'+(idx+1)+'</td><td class="mono">'+x.ip+':443</td><td class="ms">'+x.ms+' ms</td><td class="hide-m">'+(x.source==='preferred'?'优选列表'+(x.location?' · '+x.location:''):'CF 官方段抽样')+'</td><td><button class="copy" data-addr="'+x.ip+':443">复制</button></td></tr>').join('')+'</table>'
+      :'<p class="status">全部候选测速失败，可能是当前网络拦截直连 IP，请换网络重试。</p>';
+    document.querySelectorAll('#speedTable .copy').forEach(b=>b.onclick=()=>copyText(b.dataset.addr,b));
+    document.getElementById('speedCopySub').disabled=!speedResults.length;
+    document.getElementById('speedUse').disabled=!speedResults.length;
+  }catch(err){st.textContent='❌ '+err.message}
+  btn.disabled=false;
+};
+document.getElementById('speedCopySub').onclick=e=>copyText(speedResults.map(x=>x.ip+':443#本地测速 '+x.ms+'ms').join('\\n'),e.target);
+document.getElementById('speedUse').onclick=()=>{
+  items=speedResults.map((x,idx)=>({ip:x.ip,host:x.ip,port:443,address:x.ip+':443',region:'',regionName:'本地测速',location:'当前网络实测',latency:x.ms,good:idx<3,label:'本地测速 '+x.ms+'ms',raw:x.ip+':443#本地测速 '+x.ms+'ms'}));
+  renderPreferred();
+  document.getElementById('prefStatus').textContent='已切换为本地测速结果（共 '+items.length+' 条，当前网络实测）';
+  document.getElementById('prefTable').scrollIntoView({behavior:'smooth'});
 };
 document.getElementById('check').onclick=async e=>{
   const btn=e.target,st=document.getElementById('checkStatus');
@@ -407,6 +543,7 @@ export default {
       });
     }
     if (url.pathname === '/api/preferred') return handlePreferred(url);
+    if (url.pathname === '/api/candidates') return handleCandidates();
     if (url.pathname === '/sub') return handleSub(url);
     if (url.pathname === '/api/check') {
       if (request.method !== 'POST') return json({ ok: false, error: '请用 POST' }, 405);
