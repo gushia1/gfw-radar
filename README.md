@@ -19,7 +19,13 @@
 
 ## 数据来源声明
 
-优选 IP 数据抓取自 **776771.xyz**（`https://776771.xyz/{regions}={count}`），延迟为其采样点数据，非本站实测，也非国内三网探针数据。本站仅做解析、转发展示，接口响应中注明来源。抓取失败时接口返回 502 与明确错误信息。
+优选 IP 数据三级来源，自动切换、站点不断：
+
+1. **主源 776771.xyz**（`https://776771.xyz/{regions}={count}`），延迟为其采样点数据，非本站实测，也非国内三网探针数据。
+2. **备用源 ipdb.api.030101.xyz**（`https://ipdb.api.030101.xyz/?type=bestproxy&country=true`，行格式 `IP#国家码`）：主源网络错误/非 200/解析 0 条时自动切换，按请求地区过滤、每区取 `count` 条、端口默认 443、延迟未知（前端显示“—”），响应 `fallback: true`。
+3. **内置静态快照**（2026-12-13 抓取自 776771 各区前 5，SG 当时无数据）：两源都挂时返回，响应 `fallback: "snapshot"`。
+
+`/api/preferred` 响应含 `source`/`fallback`/`fetchedAt`，前端显示当前数据来源（主源/备用源/快照）与更新时间；`/sub` 同样走三级切换，响应头 `X-Data-Source`/`X-Fallback` 标明来源。
 
 使用方式：把现有 Cloudflare 节点地址换成优选 IP、端口填 443（或行内端口），Host 与 SNI 保持原节点域名不变，再在手机客户端实测延迟。
 
@@ -44,5 +50,5 @@ npx wrangler deploy
 
 ```bash
 node --check _worker.js   # 语法检查（cloudflare:sockets 仅 Workers 可用，不在 Node 运行）
-node test-parse.mjs       # 776771 样本行解析自测
+node test-parse.mjs       # 主源 + 备用源样本行解析自测
 ```

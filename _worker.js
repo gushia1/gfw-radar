@@ -1,8 +1,39 @@
 // GFW Radar — 自有优选 IP 提取 + 节点连通性检测
-// 数据来源：776771.xyz（优选 IP 列表），本 Worker 仅做抓取解析与转发展示。
+// 数据来源：主源 776771.xyz，备用源 ipdb.api.030101.xyz，兜底内置静态快照。
 import { connect } from 'cloudflare:sockets';
 
 const SOURCE_BASE = 'https://776771.xyz';
+const FALLBACK_URL = 'https://ipdb.api.030101.xyz/?type=bestproxy&country=true';
+const FALLBACK_NAME = 'ipdb.api.030101.xyz（备用源）';
+// 静态快照：2026-12-13 抓取自 776771.xyz 各区前 5（SG 当时无数据）；两源都挂时兜底。
+const SNAPSHOT_DATE = '2026-12-13';
+const SNAPSHOT = [
+  '43.129.73.166:443#🇭🇰 香港 · 香港 (HK) 46 ms 优',
+  '8.218.219.220:443#🇭🇰 香港 · 香港 (HK) 18 ms 优',
+  '42.98.74.174:443#🇭🇰 香港 · 中环 (HK) 54 ms 优',
+  '42.200.230.11:443#🇭🇰 香港 · 荃湾 (HK) 16 ms 优',
+  '43.128.25.55:443#🇭🇰 香港 · 香港 (HK) 39 ms 优',
+  '35.236.165.92:443#🇹🇼 中華民國 · 臺北市 (TW) 33 ms 优',
+  '118.166.9.114:443#🇹🇼 台湾 · 新北 (TW) 33 ms 优',
+  '35.221.213.37:8444#🇹🇼 中華民國 · 臺北市 (TW) 48 ms 优',
+  '61.224.82.30:8443#🇹🇼 台湾 · 半线 (TW) 56 ms 优',
+  '125.230.84.240:443#🇹🇼 台湾 · 台南市 (TW) 41 ms 优',
+  '138.2.41.8:443#🇯🇵 日本 · 大阪市 (JP) 77 ms',
+  '152.70.86.199:443#🇯🇵 日本 · 大阪市 (JP) 51 ms 优',
+  '150.230.212.247:443#🇯🇵 日本 · 印西市 (JP) 66 ms',
+  '141.147.171.3:443#🇯🇵 日本 · 东京 (JP) 92 ms',
+  '155.248.189.220:443#🇯🇵 日本 · 印西市 (JP) 74 ms',
+  '193.123.229.104:443#🇰🇷 韩国 · 首尔特别市 (KR) 170 ms',
+  '193.122.119.241:443#🇰🇷 韩国 · 首尔特别市 (KR) 195 ms',
+  '152.69.224.195:443#🇰🇷 韩国 · 春川市 (KR) 47 ms 优',
+  '140.238.2.201:443#🇰🇷 韩国 · 首尔特别市 (KR) 177 ms',
+  '193.122.96.190:443#🇰🇷 韩国 · 首尔特别市 (KR) 101 ms',
+  '43.110.49.193:443#🇺🇸 美国 · 明克勒 (US) 181 ms',
+  '43.110.39.42:443#🇺🇸 美国 · 明克勒 (US) 148 ms',
+  '43.172.92.231:443#🇺🇸 美国 · 圣克拉拉 (US) 174 ms',
+  '43.172.94.90:443#🇺🇸 美国 · 圣克拉拉 (US) 143 ms',
+  '43.172.90.175:443#🇺🇸 美国 · 圣克拉拉 (US) 151 ms',
+];
 const ALLOWED_REGIONS = ['hk', 'tw', 'jp', 'kr', 'sg', 'us'];
 const REGION_NAMES = { HK: '香港', TW: '台湾', JP: '日本', KR: '韩国', SG: '新加坡', US: '美国' };
 
@@ -75,6 +106,69 @@ async function fetchPreferred(regions, count) {
   return { url, items };
 }
 
+// 备用源行格式：8.212.14.90#HK（IP#国家码，无端口无延迟）
+export function parseFallbackLine(line) {
+  const raw = String(line || '').trim();
+  const m = raw.match(/^([A-Za-z0-9.-]+)#([A-Z]{2})$/);
+  if (!m) return null;
+  const host = m[1], region = m[2], port = 443;
+  const label = `${REGION_NAMES[region] || region} (${region})`;
+  return {
+    ip: host, host, port, address: `${host}:${port}`, region,
+    regionName: REGION_NAMES[region] || region,
+    location: REGION_NAMES[region] || region,
+    latency: null, good: false, label,
+    raw: `${host}:${port}#${label}`,
+  };
+}
+
+function pickByRegion(items, regions, count) {
+  const want = regions.map((r) => r.toUpperCase());
+  const out = [];
+  for (const code of want) {
+    out.push(...items.filter((i) => i.region === code).slice(0, count));
+  }
+  return out;
+}
+
+async function fetchFallback(regions, count) {
+  const resp = await fetch(FALLBACK_URL, {
+    headers: { 'User-Agent': 'gfw-radar/1.0 (+https://radar.117480.cc.cd)' },
+    cf: { cacheTtl: 300, cacheEverything: true },
+  });
+  if (!resp.ok) throw new Error(`备用源返回 HTTP ${resp.status}`);
+  const text = await resp.text();
+  const all = text.split(/\r?\n/).map(parseFallbackLine).filter(Boolean);
+  const items = pickByRegion(all, regions, count);
+  if (!items.length) throw new Error('备用源无匹配地区数据');
+  return { url: FALLBACK_URL, items };
+}
+
+function snapshotItems(regions, count) {
+  const all = SNAPSHOT.map(parseLine).filter(Boolean);
+  return pickByRegion(all, regions, count);
+}
+
+// 主源 → 备用源 → 静态快照，任一成功即返回
+async function fetchPreferredAny(regions, count) {
+  try {
+    const { url, items } = await fetchPreferred(regions, count);
+    return { source: '776771.xyz', sourceUrl: url, items, fallback: false };
+  } catch (e1) {
+    try {
+      const { url, items } = await fetchFallback(regions, count);
+      return { source: FALLBACK_NAME, sourceUrl: url, items, fallback: true, primaryError: String(e1 && e1.message || e1) };
+    } catch (e2) {
+      const items = snapshotItems(regions, count);
+      return {
+        source: `内置静态快照（${SNAPSHOT_DATE}）`, sourceUrl: '', items, fallback: 'snapshot',
+        primaryError: String(e1 && e1.message || e1),
+        fallbackError: String(e2 && e2.message || e2),
+      };
+    }
+  }
+}
+
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -85,47 +179,39 @@ function json(data, status = 200, extraHeaders = {}) {
 async function handlePreferred(url) {
   const regions = normalizeRegions(url.searchParams.get('regions'));
   const count = normalizeCount(url.searchParams.get('count'));
-  try {
-    const { url: sourceUrl, items } = await fetchPreferred(regions, count);
-    return json(
-      {
-        ok: true,
-        source: '776771.xyz',
-        sourceUrl,
-        regions,
-        count,
-        total: items.length,
-        fetchedAt: new Date().toISOString(),
-        items,
-      },
-      200,
-      { 'Cache-Control': 'public, max-age=300' },
-    );
-  } catch (e) {
-    return json({ ok: false, source: '776771.xyz', error: String(e && e.message || e) }, 502, {
-      'Cache-Control': 'no-store',
-    });
-  }
+  const r = await fetchPreferredAny(regions, count);
+  return json(
+    {
+      ok: true,
+      source: r.source,
+      sourceUrl: r.sourceUrl,
+      fallback: r.fallback,
+      ...(r.primaryError ? { primaryError: r.primaryError } : {}),
+      ...(r.fallbackError ? { fallbackError: r.fallbackError } : {}),
+      regions,
+      count,
+      total: r.items.length,
+      fetchedAt: new Date().toISOString(),
+      items: r.items,
+    },
+    200,
+    { 'Cache-Control': r.fallback ? 'public, max-age=60' : 'public, max-age=300' },
+  );
 }
 
 async function handleSub(url) {
   const regions = normalizeRegions(url.searchParams.get('regions'));
   const count = normalizeCount(url.searchParams.get('count'));
-  try {
-    const { items } = await fetchPreferred(regions, count);
-    const body = items.map((i) => i.raw).join('\n') + '\n';
-    return new Response(body, {
-      headers: {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'Cache-Control': 'public, max-age=300',
-      },
-    });
-  } catch (e) {
-    return new Response(`# 抓取失败: ${String(e && e.message || e)}\n`, {
-      status: 502,
-      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
-    });
-  }
+  const r = await fetchPreferredAny(regions, count);
+  const body = r.items.map((i) => i.raw).join('\n') + '\n';
+  return new Response(body, {
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': r.fallback ? 'public, max-age=60' : 'public, max-age=300',
+      'X-Data-Source': encodeURIComponent(r.source),
+      'X-Fallback': String(r.fallback),
+    },
+  });
 }
 
 function validTarget(t) {
@@ -227,7 +313,7 @@ th{color:var(--muted);font-weight:500}
 <body>
 <div class="wrap">
 <h1>🛰️ GFW Radar</h1>
-<p class="sub">优选 IP 提取 + 节点连通性检测 · 优选数据来源 <a href="https://776771.xyz" target="_blank" rel="noopener" style="color:var(--cyan)">776771.xyz</a>，延迟为其采样点数据，非本地实测；把现有 CF 节点地址换成优选 IP、端口 443、Host/SNI 保持原域名，再在手机上实测。</p>
+<p class="sub">优选 IP 提取 + 节点连通性检测 · 优选数据主源 <a href="https://776771.xyz" target="_blank" rel="noopener" style="color:var(--cyan)">776771.xyz</a>，主源故障自动切备用源/内置快照，延迟为采样点数据，非本地实测；把现有 CF 节点地址换成优选 IP、端口 443、Host/SNI 保持原域名，再在手机上实测。</p>
 
 <div class="card">
 <h2>⚡ 优选 IP 提取</h2>
@@ -277,9 +363,9 @@ document.getElementById('load').onclick=async e=>{
     const r=await fetch('/api/preferred?'+params());const d=await r.json();
     if(!d.ok)throw new Error(d.error||'提取失败');
     items=d.items;
-    st.textContent='共 '+d.total+' 条 · 来源 '+d.source+' · '+new Date(d.fetchedAt).toLocaleTimeString();
+    st.textContent='共 '+d.total+' 条 · 数据来源：'+(d.fallback==='snapshot'?'内置快照':d.fallback?'备用源':'主源')+'（'+d.source+'）· 更新 '+new Date(d.fetchedAt).toLocaleString();
     document.getElementById('prefTable').innerHTML='<table><tr><th>IP:端口</th><th>地区</th><th class="hide-m">位置</th><th>延迟</th><th></th></tr>'+
-      items.map(i=>'<tr><td class="mono">'+i.address+'</td><td>'+i.regionName+' ('+i.region+')</td><td class="hide-m">'+i.location+'</td><td class="ms">'+(i.latency??'-')+' ms '+(i.good?'<span class="good">优</span>':'')+'</td><td><button class="copy" data-addr="'+i.address+'">复制</button></td></tr>').join('')+'</table>';
+      items.map(i=>'<tr><td class="mono">'+i.address+'</td><td>'+i.regionName+' ('+i.region+')</td><td class="hide-m">'+i.location+'</td><td class="ms">'+(i.latency==null?'—':i.latency+' ms')+' '+(i.good?'<span class="good">优</span>':'')+'</td><td><button class="copy" data-addr="'+i.address+'">复制</button></td></tr>').join('')+'</table>';
     document.querySelectorAll('.copy').forEach(b=>b.onclick=()=>copyText(b.dataset.addr,b));
   }catch(err){st.textContent='❌ '+err.message}
   btn.disabled=false;
