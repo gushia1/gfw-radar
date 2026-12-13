@@ -1,0 +1,332 @@
+// GFW Radar — 自有优选 IP 提取 + 节点连通性检测
+// 数据来源：776771.xyz（优选 IP 列表），本 Worker 仅做抓取解析与转发展示。
+import { connect } from 'cloudflare:sockets';
+
+const SOURCE_BASE = 'https://776771.xyz';
+const ALLOWED_REGIONS = ['hk', 'tw', 'jp', 'kr', 'sg', 'us'];
+const REGION_NAMES = { HK: '香港', TW: '台湾', JP: '日本', KR: '韩国', SG: '新加坡', US: '美国' };
+
+function normalizeRegions(input) {
+  const parts = String(input || 'hk-tw-jp-kr-sg-us')
+    .toLowerCase().split(/[-,]/).map((s) => s.trim()).filter(Boolean);
+  const valid = [...new Set(parts.filter((r) => ALLOWED_REGIONS.includes(r)))];
+  return valid.length ? valid : ALLOWED_REGIONS.slice();
+}
+
+function normalizeCount(input) {
+  const n = parseInt(input, 10);
+  if (!Number.isFinite(n)) return 5;
+  return Math.min(20, Math.max(1, n));
+}
+
+// 解析一行：43.129.73.166:443#🇭🇰 香港 · 香港 (HK) 46 ms 优
+export function parseLine(line) {
+  const raw = String(line || '').trim();
+  if (!raw) return null;
+  const m = raw.match(/^([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):(\d{1,5})(?:#(.*))?$/);
+  if (!m) return null;
+  const host = m[1].replace(/^\[|\]$/g, '');
+  const port = parseInt(m[2], 10);
+  const label = (m[3] || '').trim();
+  const regionMatch = label.match(/\(([A-Z]{2})\)/);
+  const region = regionMatch ? regionMatch[1] : '';
+  const msMatch = label.match(/(\d+)\s*ms/i);
+  const latency = msMatch ? parseInt(msMatch[1], 10) : null;
+  // 地区描述：去掉国旗 emoji、(XX)、延迟和尾部“优”
+  const location = label
+    .replace(/\([A-Z]{2}\)/g, '')
+    .replace(/\d+\s*ms/i, '')
+    .replace(/优\s*$/, '')
+    .replace(/^[^一-鿿A-Za-z]+/, '')
+    .trim();
+  return {
+    ip: host,
+    host,
+    port,
+    address: `${host}:${port}`,
+    region,
+    regionName: REGION_NAMES[region] || region || '未知',
+    location,
+    latency,
+    good: /优\s*$/.test(label),
+    label,
+    raw,
+  };
+}
+
+export function parsePreferredText(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map(parseLine)
+    .filter(Boolean)
+    .sort((a, b) => (a.latency ?? 1e9) - (b.latency ?? 1e9));
+}
+
+async function fetchPreferred(regions, count) {
+  const url = `${SOURCE_BASE}/${regions.join('-')}=${count}`;
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': 'gfw-radar/1.0 (+https://radar.117480.cc.cd)' },
+    cf: { cacheTtl: 300, cacheEverything: true },
+  });
+  if (!resp.ok) throw new Error(`上游 776771.xyz 返回 HTTP ${resp.status}`);
+  const text = await resp.text();
+  const items = parsePreferredText(text);
+  if (!items.length) throw new Error('上游返回内容无法解析（无有效 IP 行）');
+  return { url, items };
+}
+
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders },
+  });
+}
+
+async function handlePreferred(url) {
+  const regions = normalizeRegions(url.searchParams.get('regions'));
+  const count = normalizeCount(url.searchParams.get('count'));
+  try {
+    const { url: sourceUrl, items } = await fetchPreferred(regions, count);
+    return json(
+      {
+        ok: true,
+        source: '776771.xyz',
+        sourceUrl,
+        regions,
+        count,
+        total: items.length,
+        fetchedAt: new Date().toISOString(),
+        items,
+      },
+      200,
+      { 'Cache-Control': 'public, max-age=300' },
+    );
+  } catch (e) {
+    return json({ ok: false, source: '776771.xyz', error: String(e && e.message || e) }, 502, {
+      'Cache-Control': 'no-store',
+    });
+  }
+}
+
+async function handleSub(url) {
+  const regions = normalizeRegions(url.searchParams.get('regions'));
+  const count = normalizeCount(url.searchParams.get('count'));
+  try {
+    const { items } = await fetchPreferred(regions, count);
+    const body = items.map((i) => i.raw).join('\n') + '\n';
+    return new Response(body, {
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'public, max-age=300',
+      },
+    });
+  } catch (e) {
+    return new Response(`# 抓取失败: ${String(e && e.message || e)}\n`, {
+      status: 502,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+    });
+  }
+}
+
+function validTarget(t) {
+  if (!t || typeof t.host !== 'string') return false;
+  const host = t.host.trim();
+  const port = Number(t.port);
+  if (!host || host.length > 253) return false;
+  if (!/^[A-Za-z0-9.-]+$/.test(host) && !/^[0-9a-fA-F:]+$/.test(host)) return false;
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+async function checkOne(target) {
+  const host = String(target.host).trim();
+  const port = Number(target.port);
+  const start = Date.now();
+  let socket;
+  try {
+    socket = connect({ hostname: host, port });
+    await Promise.race([
+      socket.opened,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('超时（5 秒）')), 5000)),
+    ]);
+    const ms = Date.now() - start;
+    try { await socket.close(); } catch {}
+    return { host, port, address: `${host}:${port}`, ok: true, ms };
+  } catch (e) {
+    try { if (socket) await socket.close(); } catch {}
+    return {
+      host,
+      port,
+      address: `${host}:${port}`,
+      ok: false,
+      ms: Date.now() - start,
+      error: String(e && e.message || e),
+    };
+  }
+}
+
+async function handleCheck(request) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: '请求体不是合法 JSON' }, 400);
+  }
+  const targets = Array.isArray(body && body.targets) ? body.targets : [];
+  if (!targets.length) return json({ ok: false, error: 'targets 为空' }, 400);
+  if (targets.length > 20) return json({ ok: false, error: '最多检测 20 个目标' }, 400);
+  const invalid = targets.filter((t) => !validTarget(t));
+  if (invalid.length) {
+    return json({ ok: false, error: '存在不合法的 host/port', invalid }, 400);
+  }
+  const results = await Promise.all(targets.map(checkOne));
+  return json({
+    ok: true,
+    note: '检测点为 Cloudflare Workers 边缘节点，非国内三网探针；Workers 不能连接 Cloudflare 自身 IP 段，优选 IP 可能测不通属正常。',
+    checkedAt: new Date().toISOString(),
+    results,
+  });
+}
+
+const PAGE = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GFW Radar · 优选 IP 与节点检测</title>
+<style>
+:root{--bg:#080c15;--card:rgba(24,34,54,.72);--border:rgba(255,255,255,.13);--text:#e2e8f0;--muted:#94a3b8;--accent:#3888ff;--cyan:#38bdf8;--ok:#10b981;--bad:#f43f5e;--warn:#e69539}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;padding:20px 14px 60px}
+.wrap{max-width:960px;margin:0 auto}
+h1{font-size:26px;margin-bottom:6px}
+.sub{color:var(--muted);font-size:13px;margin-bottom:20px;line-height:1.6}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px;margin-bottom:18px}
+.card h2{font-size:17px;margin-bottom:12px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.chip{border:1px solid var(--border);background:transparent;color:var(--muted);border-radius:999px;padding:6px 14px;cursor:pointer;font-size:13px}
+.chip.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+select,input,textarea{background:rgba(8,12,21,.7);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px;font-size:14px}
+textarea{width:100%;min-height:110px;font-family:ui-monospace,Menlo,monospace;resize:vertical}
+.btn{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:9px 18px;cursor:pointer;font-size:14px}
+.btn.ghost{background:transparent;border:1px solid var(--border);color:var(--text)}
+.btn:disabled{opacity:.5;cursor:wait}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:8px 6px;border-bottom:1px solid rgba(255,255,255,.07);text-align:left;word-break:break-all}
+th{color:var(--muted);font-weight:500}
+.mono{font-family:ui-monospace,Menlo,monospace}
+.ms{color:var(--cyan);font-family:ui-monospace,Menlo,monospace}
+.good{color:var(--ok)}
+.ok{color:var(--ok)}.fail{color:var(--bad)}
+.copy{background:transparent;border:1px solid var(--border);color:var(--muted);border-radius:6px;padding:3px 10px;cursor:pointer;font-size:12px}
+.copy:hover{color:#fff;border-color:var(--accent)}
+.note{color:var(--warn);font-size:12px;line-height:1.7;margin-top:10px}
+.status{color:var(--muted);font-size:13px}
+@media(max-width:640px){.hide-m{display:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>🛰️ GFW Radar</h1>
+<p class="sub">优选 IP 提取 + 节点连通性检测 · 优选数据来源 <a href="https://776771.xyz" target="_blank" rel="noopener" style="color:var(--cyan)">776771.xyz</a>，延迟为其采样点数据，非本地实测；把现有 CF 节点地址换成优选 IP、端口 443、Host/SNI 保持原域名，再在手机上实测。</p>
+
+<div class="card">
+<h2>⚡ 优选 IP 提取</h2>
+<div class="row" id="regions"></div>
+<div class="row">
+<label class="status">每区数量</label>
+<select id="count"><option>3</option><option selected>5</option><option>10</option><option>20</option></select>
+<button class="btn" id="load">提取优选 IP</button>
+<button class="btn ghost" id="copySub">复制订阅链接</button>
+<button class="btn ghost" id="copyAll">复制全部</button>
+<span class="status" id="prefStatus"></span>
+</div>
+<div id="prefTable"></div>
+</div>
+
+<div class="card">
+<h2>🔍 节点连通性检测</h2>
+<p class="sub" style="margin-bottom:10px">每行一个 host:port（域名或 IP），最多 20 个。例如 8.8.8.8:443</p>
+<textarea id="targets" placeholder="example.com:443&#10;1.1.1.1:443"></textarea>
+<div class="row" style="margin-top:12px">
+<button class="btn" id="check">开始检测</button>
+<span class="status" id="checkStatus"></span>
+</div>
+<div id="checkTable"></div>
+<p class="note">⚠️ 检测点是 Cloudflare Workers 边缘节点，不是国内电信/联通/移动探针，结果只代表“从 Cloudflare 能否连通 + 大致延迟”。另外 Workers 不能连接 Cloudflare 自身 IP 段，上面提取的优选 IP 在这里测不通是正常现象，请在手机客户端里实测延迟。</p>
+</div>
+</div>
+<script>
+const REGIONS=[['hk','🇭🇰 香港'],['tw','🇹🇼 台湾'],['jp','🇯🇵 日本'],['kr','🇰🇷 韩国'],['sg','🇸🇬 新加坡'],['us','🇺🇸 美国']];
+const selected=new Set(REGIONS.map(r=>r[0]));
+const regionsEl=document.getElementById('regions');
+REGIONS.forEach(([code,name])=>{
+  const b=document.createElement('button');b.className='chip on';b.textContent=name;
+  b.onclick=()=>{selected.has(code)?selected.delete(code):selected.add(code);b.classList.toggle('on')};
+  regionsEl.appendChild(b);
+});
+let items=[];
+function params(){return 'regions='+[...selected].join('-')+'&count='+document.getElementById('count').value}
+async function copyText(t,btn){try{await navigator.clipboard.writeText(t);const o=btn.textContent;btn.textContent='已复制 ✓';setTimeout(()=>btn.textContent=o,1200)}catch{prompt('复制失败，请手动复制：',t)}}
+document.getElementById('copySub').onclick=e=>copyText(location.origin+'/sub?'+params(),e.target);
+document.getElementById('copyAll').onclick=e=>copyText(items.map(i=>i.raw).join('\\n'),e.target);
+document.getElementById('load').onclick=async e=>{
+  const btn=e.target,st=document.getElementById('prefStatus');
+  if(!selected.size){st.textContent='请至少选一个地区';return}
+  btn.disabled=true;st.textContent='提取中…';
+  try{
+    const r=await fetch('/api/preferred?'+params());const d=await r.json();
+    if(!d.ok)throw new Error(d.error||'提取失败');
+    items=d.items;
+    st.textContent='共 '+d.total+' 条 · 来源 '+d.source+' · '+new Date(d.fetchedAt).toLocaleTimeString();
+    document.getElementById('prefTable').innerHTML='<table><tr><th>IP:端口</th><th>地区</th><th class="hide-m">位置</th><th>延迟</th><th></th></tr>'+
+      items.map(i=>'<tr><td class="mono">'+i.address+'</td><td>'+i.regionName+' ('+i.region+')</td><td class="hide-m">'+i.location+'</td><td class="ms">'+(i.latency??'-')+' ms '+(i.good?'<span class="good">优</span>':'')+'</td><td><button class="copy" data-addr="'+i.address+'">复制</button></td></tr>').join('')+'</table>';
+    document.querySelectorAll('.copy').forEach(b=>b.onclick=()=>copyText(b.dataset.addr,b));
+  }catch(err){st.textContent='❌ '+err.message}
+  btn.disabled=false;
+};
+document.getElementById('check').onclick=async e=>{
+  const btn=e.target,st=document.getElementById('checkStatus');
+  const lines=document.getElementById('targets').value.split(/\\r?\\n/).map(s=>s.trim()).filter(Boolean);
+  const targets=[];
+  for(const line of lines){
+    const clean=line.split('#')[0].trim();
+    const m=clean.match(/^(.+):(\\d{1,5})$/);
+    if(!m){st.textContent='❌ 格式不对：'+line;return}
+    targets.push({host:m[1].replace(/^\\[|\\]$/g,''),port:+m[2]});
+  }
+  if(!targets.length){st.textContent='请先输入节点';return}
+  if(targets.length>20){st.textContent='❌ 最多 20 个';return}
+  btn.disabled=true;st.textContent='检测中…';
+  try{
+    const r=await fetch('/api/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({targets})});
+    const d=await r.json();
+    if(!d.ok)throw new Error(d.error||'检测失败');
+    st.textContent='检测完成 · '+new Date(d.checkedAt).toLocaleTimeString();
+    document.getElementById('checkTable').innerHTML='<table><tr><th>节点</th><th>结果</th><th>延迟</th><th class="hide-m">说明</th></tr>'+
+      d.results.map(x=>'<tr><td class="mono">'+x.address+'</td><td class="'+(x.ok?'ok':'fail')+'">'+(x.ok?'✅ 可达':'❌ 不可达')+'</td><td class="ms">'+x.ms+' ms</td><td class="hide-m">'+(x.error||'')+'</td></tr>').join('')+'</table>';
+  }catch(err){st.textContent='❌ '+err.message}
+  btn.disabled=false;
+};
+document.getElementById('load').click();
+</script>
+</body>
+</html>`;
+
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === '/' || url.pathname === '/index.html') {
+      return new Response(PAGE, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' },
+      });
+    }
+    if (url.pathname === '/api/preferred') return handlePreferred(url);
+    if (url.pathname === '/sub') return handleSub(url);
+    if (url.pathname === '/api/check') {
+      if (request.method !== 'POST') return json({ ok: false, error: '请用 POST' }, 405);
+      return handleCheck(request);
+    }
+    if (url.pathname === '/api/health') return json({ ok: true, service: 'gfw-radar' });
+    return json({ ok: false, error: 'Not Found' }, 404);
+  },
+};
